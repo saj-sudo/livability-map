@@ -1057,7 +1057,14 @@ Decisions taken while building Sessions 2-7 (2026-09-22):
       finest resolution that holds the point. No stage imports it (fingerprints unchanged); it
       never writes.
     - *Tools*: `place_profile`, `compare_places` (at most five), `list_dimensions`,
-      `methodology`. No ranking tool: the composite needs a person's weights (§20.5).
+      `methodology`, `ranking_options` and `rank_places` (Saj, same day: "list your parameters
+      and preferences and then get a ranked list"). The ranking is the §20.5 composite on the
+      person's own weights (0-5, merged over a preset; `PRESETS` is the twin of
+      `web/src/presets.ts`, kept equal by a test), never on weights the assistant picks. Admin1
+      regions by default (population-weighted fit, with its range and best hex) or hexes, at the
+      finest resolution built everywhere. A place where under half the total weight has data is
+      left out and counted (`min_weight_share`, default 0.5); the map has no such floor because a
+      person sees one hex at a time, while a ranked list would put thin places on top.
     - *Rules carried over*: missing is null with `res: none`, never 0 (invariant 3); each value
       carries its resolution tag, source and domain; sources not `confirmed` are named
       (`unverified_sources`); race is context only (§13.40).

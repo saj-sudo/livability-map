@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import shutil
 
 import h3
@@ -128,10 +129,96 @@ def test_missing_build_is_a_clear_error(tmp_path):
         mcp_server.Build(tmp_path)
 
 
+# ---------- ranking (SPEC §20.5) ----------
+
+def test_presets_match_the_web_app():
+    """PRESETS is the twin of web/src/presets.ts: same ids, weights and political pick."""
+    ts = (ROOT / "web" / "src" / "presets.ts").read_text(encoding="utf-8")
+    web = {}
+    for block in re.findall(r"\{\s*id: \"(\w+)\",.*?weights: \{([^}]*)\}(?:,\s*pol: \"(\w+)\")?", ts, re.S):
+        pid, body, pol = block
+        web[pid] = ({k: int(v) for k, v in re.findall(r"(\w+): (\d+)", body)}, pol or None)
+    assert web == {k: (v["weights"], v.get("pol")) for k, v in mcp_server.PRESETS.items()}
+
+
+def test_ranking_options_lists_every_weightable_dimension(build):
+    o = mcp_server.ranking_options(build)
+    ids = [d["id"] for d in o["dimensions"]]
+    assert ids[:5] == ["heat", "humid", "rflood", "cflood", "wstress"] and "wb" in ids and "pol" in ids
+    assert "race" not in ids and o["not_weightable"][0]["id"] == "race"
+    assert {p["id"] for p in o["presets"]} == set(mcp_server.PRESETS)
+
+
+def test_fit_is_the_maps_weighted_mean(build, out_dir):
+    """One hex by hand: sum(w * match) / sum(w over dimensions it has), match = 100 - score for worse-is-higher."""
+    w = {"heat": 2, "jobs": 3, "school": 1}
+    r = mcp_server.rank_places(build, weights=w, group_by="hex", res=4, limit=100, min_weight_share=0)
+    df = pd.read_parquet(out_dir / "hexes_r4.parquet").set_index("h3")
+    for res_row in r["results"][:10]:
+        row = df.loc[res_row["h3"]]
+        parts = []
+        if row["heat_ok"] and pd.notna(row["heat_score"]):
+            parts.append((2, 100 - float(row["heat_score"])))
+        for k, wt in (("jobs", 3), ("school", 1)):
+            if pd.notna(row[f"{k}_score"]):
+                parts.append((wt, float(row[f"{k}_score"])))
+        expect = sum(a * b for a, b in parts) / sum(a for a, _ in parts)
+        assert res_row["fit"] == pytest.approx(expect, abs=0.06)
+        assert res_row["no_data_for"] == [k for k, v in res_row["matches"].items() if v is None]
+    fits = [x["fit"] for x in r["results"]]
+    assert fits == sorted(fits, reverse=True)
+
+
+def test_political_lean_follows_the_pick(build, out_dir):
+    df = pd.read_parquet(out_dir / "hexes_r4.parquet")
+    row = df[df["inhabited"] & df["pol_lean"].notna()].iloc[0]
+    lean = float(row["pol_lean"])
+    for pick, expect in (("left", (lean + 100) / 2), ("right", (100 - lean) / 2), ("competitive", 100 - abs(lean))):
+        r = mcp_server.rank_places(build, weights={"pol": 1}, pol=pick, group_by="hex", res=4, limit=100)
+        hit = next(x for x in r["results"] if x["h3"] == row["h3"])
+        assert hit["fit"] == pytest.approx(expect, abs=0.06)
+
+
+def test_thin_data_is_left_out_and_said(build):
+    # lgbtq has no data outside the US-like country and the surveyed cities: weighted alone against heat,
+    # places without it hold a third of the weight with data, under a 0.5 floor
+    strict = mcp_server.rank_places(build, weights={"lgbtq": 2, "heat": 1}, group_by="hex", res=4, limit=100)
+    loose = mcp_server.rank_places(build, weights={"lgbtq": 2, "heat": 1}, group_by="hex", res=4, limit=100,
+                                   min_weight_share=0)
+    assert strict["excluded_low_data"] > 0 and any("min_weight_share" in n for n in strict["notes"])
+    assert loose["returned"] > strict["returned"]
+    assert all(x["weight_with_data"] >= 0.5 for x in strict["results"])
+
+
+def test_regions_and_filters(build):
+    r = mcp_server.rank_places(build, preset="climate", limit=50)
+    assert r["group_by"] == "region" and r["res"] == 4           # the finest built everywhere (this build: res 4)
+    assert all(x["fit_range"][0] <= x["fit"] <= x["fit_range"][1] for x in r["results"])
+    assert len({(x["country"], x["region"]) for x in r["results"]}) == len(r["results"])
+    only_xb = mcp_server.rank_places(build, preset="climate", countries=["xb"], limit=50)
+    assert only_xb["results"] and {x["country"] for x in only_xb["results"]} == {"XB"}
+    assert mcp_server.rank_places(build, preset="climate", bbox=[-180, 80, 180, 90])["results"] == []
+
+
+@pytest.mark.parametrize("kw, msg", [
+    ({"weights": {"race": 1}}, "context only"),
+    ({"weights": {"pol": 1}}, "left, right or competitive"),
+    ({"weights": {"jobs": 9}}, "from 0 to 5"),
+    ({"weights": {"nope": 1}}, "unknown dimension"),
+    ({"preset": "beach"}, "unknown preset"),
+    ({}, "no weights"),
+    ({"preset": "climate", "res": 9}, "not in this build"),
+])
+def test_rank_places_rejects_what_it_cannot_honour(build, kw, msg):
+    with pytest.raises(ValueError, match=msg):
+        mcp_server.rank_places(build, **kw)
+
+
 @pytest.mark.skipif(importlib.util.find_spec("mcp") is None, reason="the mcp extra is not installed")
-def test_server_lists_the_four_read_only_tools(out_dir):
+def test_server_lists_the_six_read_only_tools(out_dir):
     import anyio
 
     tools = anyio.run(mcp_server.build_server(out_dir).list_tools)
-    assert {t.name for t in tools} == {"place_profile", "compare_places", "list_dimensions", "methodology"}
+    assert {t.name for t in tools} == {"place_profile", "compare_places", "list_dimensions", "methodology",
+                                       "ranking_options", "rank_places"}
     assert all(t.annotations.read_only_hint for t in tools)

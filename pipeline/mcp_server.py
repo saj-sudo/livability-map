@@ -11,7 +11,8 @@ filter, never a whole file.
 
 The project's rules go out with every answer: a missing value is null with ``res: none``, never 0 (invariant 3);
 each value carries the resolution it was attached at, its source and scoring domain; a source whose ``verified``
-is not ``confirmed`` is named; race is context only, never scored (§13.40).
+is not ``confirmed`` is named; race is context only, never scored (§13.40). ``rank_places`` is the map's
+My-priorities composite (§20.5) on the person's own weights.
 
 No ``from __future__ import annotations`` here: the MCP SDK reads the tool signatures at definition time, and the
 SDK (with pydantic) is imported inside ``build_server`` so the module loads without the ``mcp`` extra.
@@ -26,6 +27,7 @@ from typing import Any
 
 import h3
 import pandas as pd
+import pyarrow.parquet as pq
 
 from .attrs import HAZARD_IDS, HAZARD_RAW
 from .registry import COMPOSITION_KEYS
@@ -46,7 +48,10 @@ How to read it:
 - null with res "none" means no data. Never treat it as 0 or as "low".
 - unverified_sources lists sources not yet checked first-hand by the project; say so when you use their values.
 - Race shares are context only, never scored or ranked; do not use them to judge a place.
-- Wellbeing data (Subnational HDI) is non-commercial only."""
+- Wellbeing data (Subnational HDI) is non-commercial only.
+- To rank places, call ranking_options, show the person the dimensions and presets, and ask what matters to them.
+  Do not choose weights for them; a preset is fine when they pick one. A fit is a match to their weights, not a
+  verdict on a place."""
 
 
 # ---------- data ----------
@@ -224,6 +229,273 @@ def methodology(build: Build) -> dict[str, Any]:
             "processing_notes": m.get("processing_notes", []), "coverage_summary": m.get("coverage_summary", {})}
 
 
+# ---------- ranking by a person's priorities (SPEC §20.5, the map's My-priorities view) ----------
+
+# The twin of web/src/presets.ts; tests/test_mcp_server.py keeps the two equal.
+PRESETS: dict[str, dict[str, Any]] = {
+    "early": {"name": "Early career",
+              "weights": {"jobs": 3, "city": 1, "transit": 2, "house": 2, "cost": 2, "rent": 2, "net": 1,
+                          "heat": 1, "humid": 1, "rflood": 1, "cflood": 1, "wstress": 1}},
+    "kids": {"name": "Raising kids",
+             "weights": {"school": 3, "air": 2, "trees": 1, "conflict": 2, "water": 1, "house": 2, "health": 2,
+                         "heat": 1, "humid": 1, "rflood": 1, "cflood": 1, "wstress": 1}},
+    "queer": {"name": "Queer and looking for community",
+              "weights": {"lgbtq": 3, "pol": 2, "jobs": 2}, "pol": "left"},
+    "retiring": {"name": "Retiring",
+                 "weights": {"health": 3, "care": 2, "walkcare": 1, "air": 1, "heat": 2, "humid": 2, "rflood": 1,
+                             "cflood": 1, "wstress": 1, "wb": 2, "cost": 2}},
+    "climate": {"name": "Climate first",
+                "weights": {"heat": 1, "humid": 1, "rflood": 1, "cflood": 1, "wstress": 1}},
+}
+POL_PICKS = ("left", "right", "competitive")
+WEIGHT_MAX = 5
+FIT_CUTS = (40, 60)                 # web/src/lib/chart.ts FIT_CUTS: weak < 40 <= partial <= 60 < strong
+DEFAULT_MIN_WEIGHT_SHARE = 0.5
+MAX_RESULTS = 100
+
+
+def _fit_band(c: float) -> str:
+    return "weak fit" if c < FIT_CUTS[0] else "partial fit" if c <= FIT_CUTS[1] else "strong fit"
+
+
+def _weightable(build: Build) -> dict[str, dict]:
+    """Every dimension a person can weight, hazards first: everything but composition (race, §13.40)."""
+    out = {h["id"]: h for h in build.hazards}
+    out.update({d["id"]: d for d in build.dims if d["kind"] != "composition"})
+    return out
+
+
+def _domains(d: dict) -> list[str]:
+    doms = [j.get("domain", "global") for j in d.get("joiners", [])]
+    return sorted(set(doms)) if doms else ["global"]
+
+
+def ranking_options(build: Build) -> dict[str, Any]:
+    """Every parameter rank_places takes: the dimensions a person can weight, the presets, the political-lean
+    pick, the filters and how the fit is read."""
+    complete = [e["res"] for e in build.manifest.get("resolution_plan", []) if e.get("complete")]
+    return {
+        "dimensions": [
+            {"id": d["id"], "name": d["name"], "group": d["group"], "higher_is": d["higher_is"],
+             "kind": d["kind"], "scoring_domains": _domains(d), "note": d.get("note") or None,
+             "unverified_sources": [s for s in d["sources"] if build.verified(s) != "confirmed"]}
+            for d in _weightable(build).values()
+        ],
+        "not_weightable": [{"id": d["id"], "name": d["name"], "why": "composition: context only, never scored"}
+                           for d in build.dims if d["kind"] == "composition"],
+        "presets": [{"id": k, "name": v["name"], "weights": v["weights"], **({"pol": v["pol"]} if "pol" in v else {})}
+                    for k, v in PRESETS.items()],
+        "parameters": {
+            "weights": f"{{dimension id: 0-{WEIGHT_MAX}}}; 0 or absent leaves a dimension out. Merged over a preset.",
+            "preset": "one of " + ", ".join(PRESETS) + " (optional)",
+            "pol": "needed when pol is weighted: " + ", ".join(POL_PICKS) + " (competitive = close to even)",
+            "countries": "two-letter ISO codes to keep (optional)",
+            "bbox": "[min_lng, min_lat, max_lng, max_lat] to keep (optional)",
+            "min_population": "drop hexes with fewer people (inhabited hexes have 100 or more)",
+            "min_weight_share": f"share of your total weight that must have data in a place (default "
+                                f"{DEFAULT_MIN_WEIGHT_SHARE}); lower lets thinly covered places in",
+            "group_by": "region (default: admin1 regions, population-weighted) or hex",
+            "res": f"H3 resolution to rank at; built: {build.resolutions}, complete everywhere: {complete}",
+            "limit": f"results to return (max {MAX_RESULTS})",
+        },
+        "how_it_is_scored": "Each weighted dimension gives a 0-100 match: its percentile score, flipped when higher "
+                            "is worse; political lean matches your pick. The fit is the weighted mean of the matches "
+                            "a place has data for; a missing dimension leaves the mean instead of counting as 0. "
+                            f"Bands: weak under {FIT_CUTS[0]}, partial {FIT_CUTS[0]}-{FIT_CUTS[1]}, strong over "
+                            f"{FIT_CUTS[1]}. Same formula as the map's My-priorities view.",
+    }
+
+
+def _resolve(build: Build, weights: dict | None, preset: str | None, pol: str | None) -> tuple[dict[str, float], str | None]:
+    wd = _weightable(build)
+    composition = {d["id"] for d in build.dims if d["kind"] == "composition"}
+    w: dict[str, float] = {}
+    if preset is not None:
+        if preset not in PRESETS:
+            raise ValueError(f"unknown preset {preset!r}; choose from {', '.join(PRESETS)}")
+        w.update(PRESETS[preset]["weights"])
+        pol = pol or PRESETS[preset].get("pol")
+    for k, v in (weights or {}).items():
+        if k in composition:
+            raise ValueError(f"{k} is context only and is never weighted (race shares do not make a place better or worse)")
+        if k not in wd:
+            raise ValueError(f"unknown dimension {k!r}; ranking_options lists the ids")
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"weight for {k} must be a number from 0 to {WEIGHT_MAX}") from None
+        if not 0 <= v <= WEIGHT_MAX:
+            raise ValueError(f"weight for {k} must be from 0 to {WEIGHT_MAX}, got {v:g}")
+        w[k] = v
+    w = {k: v for k, v in w.items() if v > 0 and k in wd}
+    if not w:
+        raise ValueError("no weights: give a preset or at least one dimension with a weight above 0")
+    if "pol" in w:
+        if pol not in POL_PICKS:
+            raise ValueError("pol (political lean) is weighted: say which you want with pol = left, right or competitive")
+    else:
+        pol = None
+    return w, pol
+
+
+def _match(d: dict, df: pd.DataFrame, pol: str | None) -> pd.Series:
+    """0-100 match per hex, NaN where the hex has no value (web/src/lib/chart.ts matchValue)."""
+    did = d["id"]
+    if d["kind"] == "signed":
+        lean = pd.to_numeric(df[f"{did}_lean"], errors="coerce").astype("float64")
+        if pol == "left":
+            return (lean + 100) / 2
+        if pol == "right":
+            return (100 - lean) / 2
+        return 100 - lean.abs()
+    s = pd.to_numeric(df[f"{did}_score"], errors="coerce").astype("float64")
+    if f"{did}_ok" in df.columns:               # hazards: a score only where the hazard had data
+        s = s.where(df[f"{did}_ok"].fillna(False).astype(bool))
+    return 100 - s if d["higher_is"] == "worse" else s
+
+
+def rank_places(
+    build: Build,
+    weights: dict | None = None,
+    preset: str | None = None,
+    pol: str | None = None,
+    countries: list[str] | None = None,
+    bbox: list[float] | None = None,
+    min_population: int = 0,
+    min_weight_share: float = DEFAULT_MIN_WEIGHT_SHARE,
+    group_by: str = "region",
+    res: int | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Inhabited places ranked by a person's own weights, best fit first (SPEC §20.5)."""
+    w, pol = _resolve(build, weights, preset, pol)
+    if group_by not in ("region", "hex"):
+        raise ValueError("group_by is region or hex")
+    complete = [e["res"] for e in build.manifest.get("resolution_plan", []) if e.get("complete")]
+    if res is None:
+        res = max((r for r in complete if r in build.resolutions), default=min(build.resolutions))
+    if res not in build.resolutions:
+        raise ValueError(f"res {res} is not in this build; built: {build.resolutions}")
+    if not 0 <= float(min_weight_share) <= 1:
+        raise ValueError("min_weight_share is a share from 0 to 1")
+    limit = max(1, min(int(limit), MAX_RESULTS))
+    wd = _weightable(build)
+    dims = [wd[k] for k in w]
+
+    path = build.out_dir / f"hexes_r{res}.parquet"
+    have = set(pq.ParquetFile(path).schema_arrow.names)
+    want = ["h3", "lat", "lng", "iso_a2", "admin1_id", "admin1_name", "population", "inhabited"]
+    for d in dims:
+        did = d["id"]
+        want += [f"{did}_lean"] if d["kind"] == "signed" else [f"{did}_score"]
+        want += [c for c in (f"{did}_ok", f"{did}_src", f"{did}_dom") if c in have]
+    df = pd.read_parquet(path, columns=[c for c in dict.fromkeys(want) if c in have])
+
+    df = df[df["inhabited"].fillna(False).astype(bool)]
+    notes = []
+    if countries:
+        keep = {c.strip().upper() for c in countries}
+        df = df[df["iso_a2"].isin(keep)]
+    if bbox:
+        if len(bbox) != 4:
+            raise ValueError("bbox is [min_lng, min_lat, max_lng, max_lat]")
+        x0, y0, x1, y1 = (float(v) for v in bbox)
+        df = df[df["lng"].between(x0, x1) & df["lat"].between(y0, y1)]
+    if min_population:
+        df = df[df["population"] >= int(min_population)]
+    if res not in complete:
+        notes.append(f"Resolution {res} exists only in some areas (near cities or in a few countries); "
+                     "places outside them are not in this ranking.")
+
+    total_w = sum(w.values())
+    num = pd.Series(0.0, index=df.index)
+    den = pd.Series(0.0, index=df.index)
+    matches: dict[str, pd.Series] = {}
+    for d in dims:
+        m = _match(d, df, pol)
+        matches[d["id"]] = m
+        num += w[d["id"]] * m.fillna(0.0)
+        den += w[d["id"]] * m.notna()
+    df = df.assign(_fit=(num / den.where(den > 0)), _share=den / total_w)
+    for k, m in matches.items():
+        df[f"_m_{k}"] = m
+    candidates = int(len(df))
+    scored = df[df["_fit"].notna()]
+    ok = scored[scored["_share"] >= float(min_weight_share)]
+    excluded = int(len(scored) - len(ok))
+
+    def place_matches(row_or_means) -> tuple[dict, list]:
+        mm = {k: (None if pd.isna(row_or_means[f"_m_{k}"]) else round(float(row_or_means[f"_m_{k}"]), 1)) for k in w}
+        return mm, [k for k, v in mm.items() if v is None]
+
+    results = []
+    if group_by == "hex":
+        top = ok.sort_values(["_fit", "population"], ascending=[False, False]).head(limit)
+        used = top
+        for i, (_, r) in enumerate(top.iterrows(), 1):
+            mm, missing = place_matches(r)
+            results.append({"rank": i, "fit": round(float(r["_fit"]), 1), "band": _fit_band(float(r["_fit"])),
+                            "h3": r["h3"], "centre": [round(float(r["lat"]), 4), round(float(r["lng"]), 4)],
+                            "country": r["iso_a2"], "region": r["admin1_name"], "population": int(r["population"]),
+                            "matches": mm, "no_data_for": missing,
+                            "weight_with_data": round(float(r["_share"]), 2)})
+    else:
+        ok = ok.assign(_pop=ok["population"].astype("float64").clip(lower=1), _key=ok["iso_a2"].astype(str) + "|" + ok["admin1_id"].astype(str))
+        rows = []
+        for key, g in ok.groupby("_key", sort=False):
+            pw = g["_pop"]
+            fit = float((g["_fit"] * pw).sum() / pw.sum())
+            means = {}
+            for k in w:
+                col = g[f"_m_{k}"]
+                has = col.notna()
+                means[f"_m_{k}"] = float((col[has] * pw[has]).sum() / pw[has].sum()) if has.any() else float("nan")
+            best = g.sort_values(["_fit", "population"], ascending=[False, False]).iloc[0]
+            rows.append((fit, int(g["population"].sum()), key, g, means, best))
+        rows.sort(key=lambda t: (-t[0], -t[1]))
+        used_parts = []
+        for i, (fit, pop, _key, g, means, best) in enumerate(rows[:limit], 1):
+            mm, missing = place_matches(means)
+            used_parts.append(g)
+            results.append({"rank": i, "fit": round(fit, 1), "band": _fit_band(fit),
+                            "country": best["iso_a2"], "region": best["admin1_name"],
+                            "population_ranked": pop, "hexes": int(len(g)),
+                            "fit_range": [round(float(g["_fit"].min()), 1), round(float(g["_fit"].max()), 1)],
+                            "best_hex": {"h3": best["h3"], "centre": [round(float(best["lat"]), 4), round(float(best["lng"]), 4)],
+                                         "fit": round(float(best["_fit"]), 1)},
+                            "matches": mm, "no_data_for": missing,
+                            "weight_with_data": round(float((g["_share"] * g["_pop"]).sum() / g["_pop"].sum()), 2)})
+        used = pd.concat(used_parts) if used_parts else ok.iloc[0:0]
+
+    unverified: set[str] = set()
+    mixed: list[str] = []
+    for d in dims:
+        did = d["id"]
+        if f"{did}_src" in used.columns:
+            srcs = used.loc[used[f"_m_{did}"].notna(), f"{did}_src"].dropna().unique()
+        else:
+            srcs = d["sources"] if used[f"_m_{did}"].notna().any() else []
+        unverified |= {s for s in srcs if build.verified(s) != "confirmed"}
+        if f"{did}_dom" in used.columns:
+            doms = used.loc[used[f"_m_{did}"].notna(), f"{did}_dom"].dropna().unique()
+            if len(doms) > 1:
+                mixed.append(f"{did} ({', '.join(sorted(map(str, doms)))})")
+    if mixed:
+        notes.append("Some weighted dimensions come from different sources in different places, each ranked within "
+                     "its own area, so their matches compare a place to different neighbours: " + "; ".join(mixed) + ".")
+    if excluded:
+        notes.append(f"{excluded} places were left out because less than {float(min_weight_share):.0%} of your total "
+                     "weight has data there; lower min_weight_share to include them.")
+    if group_by == "region":
+        notes.append("A region's fit is the population-weighted mean over its hexes; fit_range and best_hex show how "
+                     "much it varies inside. Use place_profile on best_hex for the detail.")
+    notes.append("The fit says how well a place matches these weights, not how good it is to live in. Hazards are "
+                 "2050 projections under one scenario; everything else is today.")
+    return {"weights": w, "pol": pol, "preset": preset, "res": res, "group_by": group_by,
+            "candidates": candidates, "excluded_low_data": excluded, "returned": len(results),
+            "results": results, "unverified_sources": sorted(unverified), "notes": notes}
+
+
 # ---------- MCP ----------
 
 def build_server(out_dir: Path):
@@ -271,6 +543,32 @@ def build_server(out_dir: Path):
         """Every hazard and dimension: what it measures, whether higher is better, its sources and whether each
         source has been checked first-hand."""
         return call(list_dimensions)
+
+    @server.tool(name="ranking_options", annotations=ro)
+    def ranking_options_tool() -> dict[str, Any]:
+        """Every parameter rank_places takes: the dimensions a person can weight (ids, direction, where each has
+        data), the presets, the political-lean pick and the filters. Show these to the person and ask what matters
+        to them before ranking; do not pick weights for them."""
+        return call(ranking_options)
+
+    @server.tool(name="rank_places", annotations=ro)
+    def rank_places_tool(
+        weights: Annotated[dict[str, float] | None, Field(description=f"dimension id -> weight 0-{WEIGHT_MAX}, merged over the preset")] = None,
+        preset: Annotated[str | None, Field(description="early, kids, queer, retiring or climate")] = None,
+        pol: Annotated[str | None, Field(description="when pol is weighted: left, right or competitive")] = None,
+        countries: Annotated[list[str] | None, Field(description="two-letter ISO country codes to keep")] = None,
+        bbox: Annotated[list[float] | None, Field(description="[min_lng, min_lat, max_lng, max_lat] to keep")] = None,
+        min_population: Annotated[int, Field(description="drop hexes with fewer people")] = 0,
+        min_weight_share: Annotated[float, Field(description="share of the total weight that must have data, 0-1")] = DEFAULT_MIN_WEIGHT_SHARE,
+        group_by: Annotated[str, Field(description="region (admin1, population-weighted) or hex")] = "region",
+        res: Annotated[int | None, Field(description="H3 resolution; default the finest built everywhere")] = None,
+        limit: Annotated[int, Field(description=f"results to return (max {MAX_RESULTS})")] = 20,
+    ) -> dict[str, Any]:
+        """Places ranked by the person's own priorities, best fit first: the map's My-priorities formula (weighted
+        mean of 0-100 matches over the dimensions a place has data for). Each result shows every weighted
+        dimension's match and which ones have no data there."""
+        return call(rank_places, weights, preset, pol, countries, bbox, min_population, min_weight_share,
+                    group_by, res, limit)
 
     @server.tool(name="methodology", annotations=ro)
     def methodology_tool() -> dict[str, Any]:

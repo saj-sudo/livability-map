@@ -45,6 +45,25 @@ On the Windows laptop, give `uv`'s full path (`~/.local/bin/uv.exe`) if Claude D
 | `compare_places(places)` | Up to five profiles side by side, each under its label. |
 | `list_dimensions()` | Every hazard and dimension: what it measures, whether higher is better, its sources and each source's `verified` state. |
 | `methodology()` | Scenario, horizon, resolution plan, the manifest's processing notes and coverage summary, the build date. |
+| `ranking_options()` | Every parameter `rank_places` takes: the 36 dimensions a person can weight (id, direction, scoring domains, unconfirmed sources), the five presets, the political-lean pick, the filters, and how the fit is read. |
+| `rank_places(weights, preset, pol, countries, bbox, min_population, min_weight_share, group_by, res, limit)` | Places ranked by the person's own weights, best fit first: admin1 regions (population-weighted, with the range inside and the best hex) or single hexes. Each result shows every weighted dimension's match and which have no data there. |
+
+### Ranking by your priorities
+
+`rank_places` uses the map's My-priorities formula (§20.5), so a rank here and a colour on the map agree:
+
+- Each weighted dimension gives a 0-100 match: its percentile score, flipped when higher is worse (a hazard's
+  match is 100 minus its score); political lean matches the pick (left, right or competitive).
+- The fit is `sum(weight x match) / sum(weight)` over the dimensions the place has data for. Missing leaves the mean;
+  it is never 0. Bands: weak under 40, partial 40 to 60, strong over 60.
+- Weights are 0 to 5 per dimension, merged over a preset (`early`, `kids`, `queer`, `retiring`, `climate`, the
+  twins of `web/src/presets.ts`; a test keeps them equal). Race cannot be weighted.
+- A place where less than half the total weight has data is left out by default and counted
+  (`min_weight_share`), so a hex that scores 100 on the one layer it has does not top the list.
+- The answer names dimensions whose matches come from different sources in different places (a US tract value and
+  an EU grid value rank a place against different neighbours), and every unconfirmed source it used.
+- The server's instructions tell the assistant to show the options and ask what matters before ranking, never to
+  choose the weights itself.
 
 A place name has to be geocoded by the assistant first: the server takes coordinates only, and keeps no gazetteer.
 
@@ -61,9 +80,9 @@ A place name has to be geocoded by the assistant first: the server takes coordin
 
 ## Not done
 
-- No hosted server and no ranking or search tool ("find the best places for me"): the composite of §20.5 depends on
-  weights a person sets on the map, and a ranking over 29 dimensions with mixed domains is easy to misread.
+- No hosted server, and no ranking without the person's weights: "find the best places" with no priorities given is
+  answered with the options, not a list.
 - No reading from R2 or the published PMTiles: that waits on the publish.
 
 Tests: `tests/test_mcp_server.py` builds the fixture world at res 4 once and checks the tools against the manifest's
-spot checks; the MCP listing test runs only with the `mcp` extra installed.
+spot checks, the ranking against the formula worked by hand and the presets against `web/src/presets.ts`; the MCP listing test runs only with the `mcp` extra installed.

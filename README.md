@@ -157,7 +157,7 @@ enters the repo.
 
 An assistant can read a finished build through a small read-only MCP server that runs beside it:
 `uv run --extra mcp python -m pipeline.mcp_server [--fixtures]` (place profile, compare places, list dimensions,
-methodology; every value keeps its resolution tag and source). Setup for Claude Code and Desktop: `docs/mcp.md`.
+methodology, and a ranking on your own weights or a preset; every value keeps its resolution tag and source). Setup for Claude Code and Desktop: `docs/mcp.md`.
 
 ## Web app
 

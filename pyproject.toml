@@ -36,6 +36,10 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.6",
 ]
+# the read-only MCP server over a finished build (pipeline/mcp_server.py, docs/mcp.md, SPEC §13.51)
+mcp = [
+    "mcp>=2.3,<3",
+]
 # the one-off Overture places extract on the laptop (pipeline/prep/overture_places.py, SPEC §13.49)
 overture = [
     "duckdb>=1.1",

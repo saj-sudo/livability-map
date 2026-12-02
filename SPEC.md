@@ -1050,6 +1050,20 @@ Decisions taken while building Sessions 2-7 (2026-09-22):
     - *Not proven here:* "no whole country reads as one colour" is shown on the fixture world's
       national hexes only. The check on real data is manual-steps item 23.
 
+51. **A read-only MCP server over a finished build** (Saj, 2026-12-02, after a review of all four
+    repositories): `pipeline/mcp_server.py`, stdio only, run on the laptop beside a build.
+    - *Reads* `hexes_r{res}.parquet` and `manifest.json` from one build directory (`data/out`,
+      the fixture run's, or `--out`); one row per lookup through a parquet filter on `h3`, at the
+      finest resolution that holds the point. No stage imports it (fingerprints unchanged); it
+      never writes.
+    - *Tools*: `place_profile`, `compare_places` (at most five), `list_dimensions`,
+      `methodology`. No ranking tool: the composite needs a person's weights (§20.5).
+    - *Rules carried over*: missing is null with `res: none`, never 0 (invariant 3); each value
+      carries its resolution tag, source and domain; sources not `confirmed` are named
+      (`unverified_sources`); race is context only (§13.40).
+    - *Dependency*: the `mcp` SDK 2.x as the `mcp` extra, not in CI's `dev` install; the module
+      loads without it. `docs/mcp.md` has the setup for Claude Code and Desktop.
+
 ## 14. VERIFY before code depends on it
 
 1. WB CCKP: indicator code, download format, license.

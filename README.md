@@ -153,6 +153,12 @@ countries, five admin1 regions, four towns, a desert, a coast, an island) and ru
 implemented stage against it, printing the SPEC §8.5 counts and spot checks. Real data never
 enters the repo.
 
+## MCP server (read-only, local)
+
+An assistant can read a finished build through a small read-only MCP server that runs beside it:
+`uv run --extra mcp python -m pipeline.mcp_server [--fixtures]` (place profile, compare places, list dimensions,
+methodology; every value keeps its resolution tag and source). Setup for Claude Code and Desktop: `docs/mcp.md`.
+
 ## Web app
 
 ```bash

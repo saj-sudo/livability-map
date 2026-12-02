@@ -76,6 +76,7 @@ uv run python -m pipeline mirror                                 # copy recorded
 uv run python -m pipeline.nri_check --fixtures --res 4         # NRI cross-check table (after a build with `nri`)
 uv run python -m pipeline --fixtures --res 4 validate              # release gate without uploading (--release, --max-drop)
 uv run python -m pipeline --fixtures --res 4 publish --target local  # -> web/public/data/
+uv run --extra mcp python -m pipeline.mcp_server --fixtures   # read-only MCP server over a build (docs/mcp.md, SPEC §13.51)
 cd web && npm run dev | npm test | npm run lint | npm run build | npm run deploy
 cd web && npm run build && node scripts/headers.mjs out && npm run e2e   # Playwright smoke test (needs a fixture publish --target local)
 ```
